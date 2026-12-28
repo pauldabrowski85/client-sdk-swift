@@ -128,6 +128,7 @@ final class IncomingStreamSource: @unchecked Sendable {
 final class GatedStreamChunks<Chunk: Sendable>: @unchecked Sendable {
     private let stream: AsyncThrowingStream<Chunk, Error>
     private let source: IncomingStreamSource
+    private let isClosed = StateSync(false)
 
     init(
         source: IncomingStreamSource,
@@ -182,8 +183,15 @@ final class GatedStreamChunks<Chunk: Sendable>: @unchecked Sendable {
         }
     }
 
+    func close() {
+        isClosed.mutate { $0 = true }
+        source.fail(StreamError.alreadyClosed)
+    }
+
     /// Reads are one at a time: the SDK's readers run each through their serial runner.
     func next() async throws -> Chunk? {
+        // What was buffered before the reader closed is not for a later read.
+        if isClosed.copy() { throw StreamError.alreadyClosed }
         var iterator = stream.makeAsyncIterator()
         if let chunk = try await iterator.next() { return chunk }
         // An `AsyncThrowingStream` throws its error once and then ends. A stream that failed must
@@ -213,9 +221,10 @@ final class GatedTextStreamReader: LiveKitFFI.TextStreamReaderProtocol, @uncheck
 
     func nextProgress() async -> LiveKitFFI.StreamProgress? { await reader.nextProgress() }
 
-    /// Admission first, so its error is the one a later read gets.
+    /// Recorded first, so a later read gets this error whatever the core reports as it closes.
     func close() {
-        admission.cancel(source, error: .alreadyClosed)
+        chunks.close()
+        admission.cancel(source)
         reader.close()
     }
 
@@ -250,9 +259,10 @@ final class GatedByteStreamReader: LiveKitFFI.ByteStreamReaderProtocol, @uncheck
 
     func nextProgress() async -> LiveKitFFI.StreamProgress? { await reader.nextProgress() }
 
-    /// Admission first, so its error is the one a later read gets.
+    /// Recorded first, so a later read gets this error whatever the core reports as it closes.
     func close() {
-        admission.cancel(source, error: .alreadyClosed)
+        chunks.close()
+        admission.cancel(source)
         reader.close()
     }
 

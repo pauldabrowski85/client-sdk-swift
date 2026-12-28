@@ -393,8 +393,8 @@ final class IncomingStreamAdmission: @unchecked Sendable, Loggable {
     }
 
     /// Ends `source` because its reader no longer wants it.
-    func cancel(_ source: IncomingStreamSource, error: StreamError = .terminated) {
-        end(source, with: error, reportsRejection: false)
+    func cancel(_ source: IncomingStreamSource) {
+        end(source, with: .terminated, reportsRejection: false)
     }
 
     private func end(_ source: IncomingStreamSource, with error: StreamError, reportsRejection: Bool) {

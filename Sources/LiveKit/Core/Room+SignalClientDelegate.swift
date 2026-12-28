@@ -373,7 +373,9 @@ extension Room: SignalClientDelegate {
         }
 
         if case .connected = _state.connectionState {
-            for participant in newParticipants {
+            // The same update may already have retired a participant it added.
+            let current = _state.remoteParticipants
+            for participant in newParticipants where current.values.contains(where: { $0 === participant }) {
                 delegates.notify(label: { "room.remoteParticipantDidConnect: \(participant)" }) {
                     $0.room?(self, participantDidConnect: participant)
                 }

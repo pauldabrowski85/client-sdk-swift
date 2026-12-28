@@ -86,6 +86,17 @@ struct RoomParticipantUpdatesTests {
         }
     }
 
+    @Test func participantRetiredByItsOwnBatchIsNotAnnounced() async {
+        let events = ParticipantUpdateEvents()
+        let room = makeRoom(delegate: events)
+        await update(room, [info(sid: "PA_new"), info(sid: "PA_new", state: .disconnected)])
+        #expect(room.remoteParticipants.isEmpty)
+        #expect(!events.lifecycle.copy().contains("connect:PA_new"))
+
+        await update(room, [info(sid: "PA_old"), info(sid: "PA_new")])
+        #expect(events.lifecycle.copy().filter { $0.hasPrefix("connect") } == ["connect:PA_new"])
+    }
+
     @Test(.bug("https://github.com/livekit/client-sdk-js/issues/2228"), arguments: Delivery.allCases)
     func staleDisconnectRetainsNewSession(delivery: Delivery) async throws {
         let events = ParticipantUpdateEvents()
