@@ -32,12 +32,12 @@ extension DataStreamTests {
 
         try await TestEnvironment.withRooms([RoomTestingOptions(canSubscribe: true), RoomTestingOptions(canPublishData: true)]) { rooms in
             let (receiver, sender) = (rooms[0], rooms[1])
-            let received = AsyncCompleter<[String: String]>(label: "Attributes after the end", defaultTimeout: 30)
+            let received = AsyncCompleter<([String: String], [String: String])>(label: "Attributes after the end", defaultTimeout: 30)
             if text {
                 try await receiver.registerTextStreamHandler(for: "attributes") { reader, _ in
                     do {
                         _ = try await reader.readAll()
-                        received.resume(returning: reader.info.attributes)
+                        received.resume(returning: (reader.info.attributes, reader.trailerAttributes))
                     } catch {
                         received.resume(throwing: error)
                     }
@@ -49,7 +49,7 @@ extension DataStreamTests {
                 try await receiver.registerByteStreamHandler(for: "attributes") { reader, _ in
                     do {
                         _ = try await reader.readAll()
-                        received.resume(returning: reader.info.attributes)
+                        received.resume(returning: (reader.info.attributes, reader.trailerAttributes))
                     } catch {
                         received.resume(throwing: error)
                     }
@@ -59,7 +59,10 @@ extension DataStreamTests {
                 try await writer.close(attributes: trailer)
             }
 
-            #expect(try await received.wait() == ["kept": "header", "replaced": "trailer", "added": "trailer"])
+            // Fork difference: upstream merges the trailer into `info`. The fork keeps them apart.
+            let (headerAttributes, trailerAttributes) = try await received.wait()
+            #expect(headerAttributes == header)
+            #expect(trailerAttributes == trailer)
         }
     }
 

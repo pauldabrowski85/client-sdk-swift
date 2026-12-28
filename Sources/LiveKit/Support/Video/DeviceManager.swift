@@ -38,6 +38,10 @@ class DeviceManager: @unchecked Sendable, Loggable {
     }
 
     #if os(iOS) || os(macOS) || os(tvOS)
+    // Created once on the utility queue in `init` and retained here so the KVO
+    // observations registered on it stay alive.
+    private var _discoverySession: AVCaptureDevice.DiscoverySession?
+
     private static func makeDiscoverySession() -> AVCaptureDevice.DiscoverySession {
         var deviceTypes: [AVCaptureDevice.DeviceType]
         #if os(iOS) || os(tvOS)
@@ -79,9 +83,6 @@ class DeviceManager: @unchecked Sendable, Loggable {
     private let _devicesCompleter = AsyncCompleter<[AVCaptureDevice]>(label: "devices", defaultTimeout: 10)
     private let _multiCamDeviceSetsCompleter = AsyncCompleter<[Set<AVCaptureDevice>]>(label: "multiCamDeviceSets", defaultTimeout: 10)
 
-    #if os(iOS) || os(macOS) || os(tvOS)
-    private var _discoverySession: AVCaptureDevice.DiscoverySession?
-    #endif
     private var _devicesObservation: NSKeyValueObservation?
     private var _multiCamDeviceSetsObservation: NSKeyValueObservation?
 
@@ -117,7 +118,6 @@ class DeviceManager: @unchecked Sendable, Loggable {
                 _multiCamDeviceSetsCompleter.resume(returning: [])
                 #endif
             }
-
             #if os(iOS) || os(tvOS)
             _multiCamDeviceSetsObservation = discoverySession.observe(\.supportedMultiCamDeviceSets, options: [.initial, .new]) { [weak self] _, value in
                 guard let self else { return }

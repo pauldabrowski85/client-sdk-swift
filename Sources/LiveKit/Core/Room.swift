@@ -299,6 +299,8 @@ public class Room: NSObject, @unchecked Sendable, ObservableObject, Loggable {
         var reconnectTask: AnyTaskCancellable?
         var disconnectError: LiveKitError?
         var hasPublished: Bool = false
+        // Reset by `cleanUp`: a loss from before a new connection must not resume it
+        var hasLostConnectivity: Bool = false
 
         // Dependency plane: which per-connection / per-join subsystems exist. Payloads are staged
         // and retired only through its transitions (connect / configureTransports / cleanUp).
@@ -403,10 +405,7 @@ public class Room: NSObject, @unchecked Sendable, ObservableObject, Loggable {
         // log sdk & os versions
         log("sdk: \(LiveKitSDK.version), ffi: \(LiveKitSDK.ffiVersion), os: \(String(describing: Utils.os()))(\(Utils.osVersionString())), modelId: \(String(describing: Utils.modelIdentifier() ?? "unknown"))")
 
-        // Force initialization while the initializer still exclusively owns self.
-        // Swift lazy initialization is not atomic, and these members are reachable
-        // from independent isolation domains after the delegate and tasks below
-        // publish the Room.
+        // Lazy initialization is not atomic: force these while `self` is still owned by this initializer.
         _ = localParticipant
         _ = subscriberDataChannel
         _ = publisherDataChannel
@@ -425,6 +424,8 @@ public class Room: NSObject, @unchecked Sendable, ObservableObject, Loggable {
         Task { @MainActor in
             AppStateListener.shared.delegates.add(delegate: self)
         }
+
+        ConnectivityListener.shared.add(delegate: self)
 
         Task {
             await metricsManager.register(room: self)
@@ -526,6 +527,11 @@ public class Room: NSObject, @unchecked Sendable, ObservableObject, Loggable {
         let preparedRegion = consumePreparedRegion(for: providedUrl)
 
         await cleanUp()
+
+        // A new session, not a recovery of one: the endpoint may differ from the last connect on
+        // this `Room`, or may have gained `/rtc/v1` since. `cleanUp()` deliberately keeps the
+        // negotiated path so a reconnect can honour it, so clearing it is this call's job.
+        await signalClient.resetSignalPathPreference()
 
         try Task.checkCancellation()
 
@@ -973,6 +979,32 @@ extension Room {
         // reset track settings for all RemoteTrackPublication
         for publication in remoteTrackPublications {
             publication.resetTrackSettings()
+        }
+    }
+}
+
+// MARK: - ConnectivityListenerDelegate
+
+extension Room: ConnectivityListenerDelegate {
+    func connectivityListener(_: ConnectivityListener, didUpdate hasConnectivity: Bool) {
+        guard shouldResume(onConnectivity: hasConnectivity) else { return }
+
+        Task {
+            do {
+                try await startReconnect(reason: .networkSwitch)
+            } catch {
+                log("Failed calling startReconnect, error: \(error)")
+            }
+        }
+    }
+
+    /// Records a loss. Returns `true` when connectivity returns after a loss and the room is connected with no reconnect in progress.
+    func shouldResume(onConnectivity hasConnectivity: Bool) -> Bool {
+        _state.mutate {
+            let hadLostConnectivity = $0.hasLostConnectivity
+            $0.hasLostConnectivity = !hasConnectivity
+            // A connection from before the loss can stay silent for a long time before it fails
+            return hasConnectivity && hadLostConnectivity && $0.connectionState == .connected && $0.isReconnectingWithMode == nil
         }
     }
 }
