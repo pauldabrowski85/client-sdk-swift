@@ -14,9 +14,8 @@
  * limitations under the License.
  */
 
-import Foundation
-
 internal import LiveKitWebRTC
+import Foundation
 
 /// Identifies one native libwebrtc track, independent of the ObjC wrapper that carried it.
 ///

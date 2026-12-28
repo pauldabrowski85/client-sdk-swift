@@ -14,9 +14,8 @@
  * limitations under the License.
  */
 
-import Foundation
-
 internal import LiveKitFFI
+import Foundation
 
 /// Asynchronously write to an open byte stream.
 ///
@@ -56,6 +55,7 @@ public final class ByteStreamWriter: NSObject, Sendable {
         }
     }
 
+    // Retains the existing Swift symbol and Objective-C selector for binary compatibility.
     /// Close the stream.
     ///
     /// - Parameter reason: A textual description of why the stream is being closed. Absense
@@ -63,17 +63,31 @@ public final class ByteStreamWriter: NSObject, Sendable {
     /// - Throws: ``StreamError/alreadyClosed`` if the stream is already closed, or another
     ///   ``StreamError`` if the end of the stream cannot be delivered. `CancellationError` at once
     ///   if the calling task is cancelled, but the stream can still close.
-    ///
     public func close(reason: String? = nil) async throws {
+        try await close(reason: reason, attributes: [:])
+    }
+
+    /// Close the stream, sending `attributes` with its end.
+    ///
+    /// Once the stream has ended, receivers find the attributes in
+    /// ``ByteStreamReader/trailerAttributes``.
+    ///
+    /// ```swift
+    /// try await writer.close(attributes: ["status": "complete"])
+    /// ```
+    ///
+    /// - Parameters:
+    ///   - reason: A textual description of why the stream is being closed. Absence of a reason
+    ///     indicates a normal closure.
+    ///   - attributes: Attributes to send with the end of the stream.
+    /// - Throws: ``StreamError/alreadyClosed`` if the stream is already closed, or another
+    ///   ``StreamError`` if the end of the stream cannot be delivered. `CancellationError` at once
+    ///   if the calling task is cancelled, but the stream can still close.
+    ///
+    public func close(reason: String? = nil, attributes: [String: String] = [:]) async throws {
         try checkNotCancelled()
         do {
-            try await abandoningOnCancel { [writer] in
-                if let reason {
-                    try await writer.closeWithReason(reason: reason)
-                } else {
-                    try await writer.close()
-                }
-            }
+            try await abandoningOnCancel { [writer] in try await writer.close(reason: reason, attributes: attributes) }
         } catch let error as LiveKitFFI.DataStreamError {
             throw context?.sendFailure(for: error) ?? StreamError(error)
         }

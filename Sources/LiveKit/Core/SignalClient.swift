@@ -16,9 +16,8 @@
 
 // swiftlint:disable file_length
 
-import Foundation
-
 internal import LiveKitWebRTC
+import Foundation
 
 actor SignalClient: Loggable {
     // MARK: - Types
@@ -44,7 +43,7 @@ actor SignalClient: Loggable {
         }
     }
 
-    /// A response handed over as received, for consumers that decode the wire format themselves.
+    /// Original wire bytes for consumers that decode them themselves, excluding stale participant updates.
     ///
     /// Delivered after the decoded form of the same message, so the room has already applied it.
     enum EncodedResponse {
@@ -59,6 +58,18 @@ actor SignalClient: Loggable {
     var disconnectError: LiveKitError? { _state.disconnectError }
 
     var useV0SignalPath: Bool { _state.useV0SignalPath }
+
+    /// Forgets a `/rtc` fallback negotiated earlier, so the next connect probes v1 again.
+    ///
+    /// The flag is per session, not per endpoint: `cleanUp()` keeps it so a reconnect honours it,
+    /// and only a new ``Room/connect(url:token:connectOptions:roomOptions:)`` clears it. Scoping
+    /// it per host looks more precise but is worse — ``connect(_:_:connectOptions:reconnectMode:participantSid:adaptiveStream:singlePeerConnection:publisherOffer:connectSpan:)``
+    /// records the path before the socket opens, so a *failed* probe of another region would erase
+    /// the record of the one that works. client-sdk-android and client-sdk-flutter keep the same
+    /// single per-session flag.
+    func resetSignalPathPreference() {
+        _state.mutate { $0.useV0SignalPath = false }
+    }
 
     // MARK: - Private
 
@@ -144,6 +155,22 @@ actor SignalClient: Loggable {
         }
     }
 
+    /// Creates a signaling client with injected request capture and response synchronization for tests.
+    init(testingResponse: Livekit_SignalResponse,
+         requestProcessor: @escaping QueueActor<Livekit_SignalRequest>.OnProcess,
+         responseProcessed: @escaping @Sendable () async -> Void) async throws
+    {
+        self.init()
+        _requestQueue = QueueActor(onProcess: requestProcessor)
+        _responseQueue = QueueActor { [weak self] element in
+            guard let self else { return }
+            await _process(element.response, encoded: element.encoded)
+            await responseProcessed()
+        }
+        let encoded = try testingResponse.serializedData()
+        await _responseQueue.processIfResumed((response: testingResponse, encoded: encoded))
+    }
+
     @discardableResult
     // swiftlint:disable:next function_body_length
     func connect(_ url: URL,
@@ -222,9 +249,9 @@ actor SignalClient: Loggable {
             }
 
             // Skip validation if reconnect mode
-            if reconnectMode != nil {
+            if let reconnectMode {
                 await cleanUp(withError: connectionError)
-                throw LiveKitError(.network, internalError: connectionError)
+                throw Self.reconnectError(connectionError, mode: reconnectMode, singlePeerConnection: singlePeerConnection)
             }
 
             await cleanUp(withError: connectionError)
@@ -308,6 +335,16 @@ actor SignalClient: Loggable {
 // MARK: - Private
 
 private extension SignalClient {
+    /// A reconnect skips the validation request, so on a full reconnect the v1 upgrade's 404 itself reports a server
+    /// without `/rtc/v1`, which lets `Room` fall back to `/rtc`. Every other failure stays `.network`.
+    static func reconnectError(_ error: Error, mode: ReconnectMode, singlePeerConnection: Bool) -> LiveKitError {
+        let upgradeStatus = ((error as? LiveKitError)?.internalError as? WebSocketUpgradeFailure)?.statusCode
+        if mode == .full, singlePeerConnection, upgradeStatus == 404 {
+            return LiveKitError(.serviceNotFound, internalError: error)
+        }
+        return LiveKitError(.network, internalError: error)
+    }
+
     // Send request or enqueue while reconnecting
     func _sendRequest(_ request: Livekit_SignalRequest) async throws {
         guard connectionState != .disconnected else {
@@ -374,9 +411,18 @@ extension SignalClient {
         default: break
         }
 
+        // Handled before the next message is read: the server's close frame follows its leave, and that failure must
+        // not reconnect a participant the server removed.
+        // In its own task: the delegate's cleanup cancels this message loop, which must not cancel the cleanup.
+        // Awaiting `.value` keeps the ordering and does not forward that cancellation.
+        if case .leave = response.message {
+            await Task { await self._process(response, encoded: rawData) }.value
+            return
+        }
+
         Task.detached {
             let alwaysProcess = switch response.message {
-            case .join, .reconnect, .leave: true
+            case .join, .reconnect: true
             default: false
             }
             // Always process join or reconnect messages even if suspended...
@@ -386,6 +432,12 @@ extension SignalClient {
 }
 
 private extension SignalClient {
+    func completeJoinResponse(_ response: Livekit_JoinResponse, from socket: WebSocket?) {
+        // A delayed callback from a retired connection must not complete a new connect().
+        guard _state.socket === socket else { return }
+        _connectResponseCompleter.resume(returning: .join(response))
+    }
+
     // swiftlint:disable:next cyclomatic_complexity function_body_length
     func _process(_ signalResponse: Livekit_SignalResponse, encoded: Data) async {
         guard connectionState != .disconnected else {
@@ -403,13 +455,15 @@ private extension SignalClient {
             // owned: the oneof getter hands out a view into the decoded
             // `SignalResponse`, and this is kept for the whole session
             _state.mutate { $0.lastJoinResponse = joinResponse.owned() }
-            // The encoded form second: consumers that parse the wire format themselves must see
-            // it only once the room has applied the decoded one. Ordered but not awaited — this
-            // runs on the response queue, so waiting here would put app delegate code in front
-            // of every later signal message.
-            _delegate.notifyDetached(inOrder: { await $0.signalClient(self, didReceiveConnectResponse: .join(joinResponse)) },
-                                     { await $0.signalClient(self, didReceiveEncodedResponse: .join(encoded)) })
-            _connectResponseCompleter.resume(returning: .join(joinResponse))
+            // Apply the snapshot as one delegate operation before connect() can resume
+            // response queues. Later updates must not overtake its encoded data-track view.
+            Task.detachedDiscarding { [delegate = _delegate, socket = _state.socket] in
+                try await delegate.notifyAsync { delegate in
+                    await delegate.signalClient(self, didReceiveConnectResponse: .join(joinResponse))
+                    await delegate.signalClient(self, didReceiveEncodedResponse: .join(encoded))
+                }
+                await self.completeJoinResponse(joinResponse, from: socket)
+            }
             await _restartPingTimer()
 
         case let .reconnect(response):
@@ -434,8 +488,15 @@ private extension SignalClient {
             _delegate.notifyDetached { await $0.signalClient(self, didReceiveIceCandidate: iceCandidate, target: trickle.target) }
 
         case let .update(update):
-            _delegate.notifyDetached(inOrder: { await $0.signalClient(self, didUpdateParticipants: update.participants) },
-                                     { await $0.signalClient(self, didReceiveEncodedResponse: .participantUpdate(encoded)) })
+            _delegate.notifyDetached { delegate in
+                let ignored = await delegate.signalClient(self, didUpdateParticipants: update.participants)
+                do {
+                    let filtered = try Self.filterParticipantUpdate(encoded, removing: ignored)
+                    await delegate.signalClient(self, didReceiveEncodedResponse: .participantUpdate(filtered))
+                } catch {
+                    self.log("Failed to filter participant update: \(error)", .error)
+                }
+            }
 
         case let .roomUpdate(update):
             _delegate.notifyDetached { await $0.signalClient(self, didUpdateRoom: update.room) }
@@ -461,7 +522,11 @@ private extension SignalClient {
             _delegate.notifyDetached { await $0.signalClient(self, didUpdateRemoteMute: Track.Sid(from: mute.sid), muted: mute.muted) }
 
         case let .leave(leave):
-            _delegate.notifyDetached {
+            // A delegate callback ahead of the leave can still hold or register a publication: it fails too, until `cleanUp()`.
+            if [.disconnect, .resume, .reconnect].contains(leave.action) {
+                await _addTrackCompleters.reset(throwing: LiveKitError.from(reason: leave.reason), rejectingNew: true)
+            }
+            try? await _delegate.notifyAsync {
                 await $0.signalClient(self,
                                       didReceiveLeave: leave.action,
                                       reason: leave.reason,
@@ -530,8 +595,8 @@ private extension SignalClient {
 
 extension SignalClient {
     func resumeQueues() async {
-        await _responseQueue.resume()
         await _requestQueue.resume()
+        await _responseQueue.resume()
     }
 
     /// Whether `response` passes the gate armed by `cleanUp()`; a Join/ReconnectResponse opens it.

@@ -19,9 +19,8 @@
 #if !COCOAPODS && !LK_XCFRAMEWORK
 import LiveKitNanopb
 #endif
-import Foundation
-
 internal import LiveKitWebRTC
+import Foundation
 
 extension Room: SignalClientDelegate {
     func signalClient(_: SignalClient, didUpdateConnectionState connectionState: ConnectionState,
@@ -274,7 +273,8 @@ extension Room: SignalClientDelegate {
         }
     }
 
-    func signalClient(_: SignalClient, didUpdateParticipants participants: [Livekit_ParticipantInfo]) async {
+    @discardableResult
+    func signalClient(_: SignalClient, didUpdateParticipants participants: [Livekit_ParticipantInfo]) async -> IndexSet {
         log("participants: \(participants)")
 
         var disconnectedParticipants = [(
@@ -283,24 +283,12 @@ extension Room: SignalClientDelegate {
             Participant.Sid,
             UInt64
         )]()
+        var replacedParticipants = [RemoteParticipant]()
         var newParticipants = [RemoteParticipant]()
+        var ignoredParticipants = IndexSet()
 
         _state.mutate {
-            for info in participants where info.state == .disconnected {
-                let identity = Participant.Identity(from: info.identity)
-                let sid = Participant.Sid(from: info.sid)
-                if let participant = $0.remoteParticipants[identity], participant.sid == sid {
-                    disconnectedParticipants.append((
-                        participant,
-                        identity,
-                        sid,
-                        participant.dataPacketReceiveGeneration
-                    ))
-                    $0.remoteParticipants[identity] = nil
-                }
-            }
-
-            for info in participants {
+            for (index, info) in participants.enumerated() {
                 let infoIdentity = Participant.Identity(from: info.identity)
 
                 if infoIdentity == localParticipant.identity {
@@ -308,25 +296,39 @@ extension Room: SignalClientDelegate {
                     continue
                 }
 
-                if info.state == .disconnected {
+                let participant = $0.remoteParticipants[infoIdentity]
+                if participant?.isOlderSession(info) == true {
+                    ignoredParticipants.insert(index)
                     continue
+                }
+
+                if info.state == .disconnected {
+                    if let participant, let sid = participant.sid {
+                        disconnectedParticipants.append((
+                            participant,
+                            infoIdentity,
+                            sid,
+                            participant.dataPacketReceiveGeneration
+                        ))
+                    }
+                    $0.remoteParticipants[infoIdentity] = nil
                 } else {
                     let infoSid = Participant.Sid(from: info.sid)
-                    let current = $0.remoteParticipants[infoIdentity]
-                    let isNewParticipant = current?.sid != infoSid
+                    let isNewParticipant = participant?.sid != infoSid
                     // A new SID under a known identity is a new connection replacing the old one
                     // (the publisher's full reconnect, or the server evicting a duplicate
                     // identity). The old SID's disconnect may never arrive, or arrive after this
                     // update when it no longer matches, so retire the replaced connection here
                     // exactly as if its disconnect had come first: its tracks are unpublished
                     // and it disconnects before the replacement connects.
-                    if let current, isNewParticipant, let currentSid = current.sid {
+                    if let current = participant, isNewParticipant, let currentSid = current.sid {
                         disconnectedParticipants.append((
                             current,
                             infoIdentity,
                             currentSid,
                             current.dataPacketReceiveGeneration
                         ))
+                        replacedParticipants.append(current)
                     }
                     let participant = $0.updateRemoteParticipant(info: info, room: self)
 
@@ -339,6 +341,11 @@ extension Room: SignalClientDelegate {
             }
         }
 
+        // A replacement may announce the same data tracks again, and Rust keeps those. Detach them
+        // without retiring them, so the encoded update can attach them to the replacement.
+        for participant in replacedParticipants {
+            participant._state.mutate { $0.dataTracks = [] }
+        }
         for (participant, _, _, _) in disconnectedParticipants {
             participant.invalidateAllSubscriptionAdmissionsForOwnershipLoss()
         }
@@ -366,12 +373,15 @@ extension Room: SignalClientDelegate {
         }
 
         if case .connected = _state.connectionState {
-            for participant in newParticipants {
+            // The same update may already have retired a participant it added.
+            let current = _state.remoteParticipants
+            for participant in newParticipants where current.values.contains(where: { $0 === participant }) {
                 delegates.notify(label: { "room.remoteParticipantDidConnect: \(participant)" }) {
                     $0.room?(self, participantDidConnect: participant)
                 }
             }
         }
+        return ignoredParticipants
     }
 
     func signalClient(_: SignalClient, didUnpublishLocalTrack localTrack: Livekit_TrackUnpublishedResponse) async {

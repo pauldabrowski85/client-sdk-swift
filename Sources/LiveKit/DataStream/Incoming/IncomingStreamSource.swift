@@ -82,6 +82,11 @@ final class IncomingStreamSource: @unchecked Sendable {
         state.read { $0.participantSid }
     }
 
+    /// Why the stream ended, when it did not end normally.
+    var failure: Error? {
+        state.read { $0.failure }
+    }
+
     func learn(participantSid: Participant.Sid) {
         state.mutate { if $0.participantSid == nil { $0.participantSid = participantSid } }
     }
@@ -122,6 +127,8 @@ final class IncomingStreamSource: @unchecked Sendable {
 /// lets admission end the reader without waiting for the core.
 final class GatedStreamChunks<Chunk: Sendable>: @unchecked Sendable {
     private let stream: AsyncThrowingStream<Chunk, Error>
+    private let source: IncomingStreamSource
+    private let isClosed = StateSync(false)
 
     init(
         source: IncomingStreamSource,
@@ -133,6 +140,7 @@ final class GatedStreamChunks<Chunk: Sendable>: @unchecked Sendable {
             bufferingPolicy: .bufferingOldest(source.limits.maxBufferedChunks)
         )
         self.stream = stream
+        self.source = source
         // A reader dropped before its stream ended frees the stream at once, not at the next
         // chunk: a sender that went quiet would otherwise keep the slot.
         continuation.onTermination = { termination in
@@ -166,7 +174,7 @@ final class GatedStreamChunks<Chunk: Sendable>: @unchecked Sendable {
                 }
                 continuation.finish()
             } catch {
-                continuation.finish(throwing: error)
+                source.fail(error)
             }
         }
         if let failure = source.attach(finish: { continuation.finish(throwing: $0) }, pump: pump) {
@@ -175,28 +183,50 @@ final class GatedStreamChunks<Chunk: Sendable>: @unchecked Sendable {
         }
     }
 
-    /// Reads are one at a time: the SDK's readers run each through their serial runner. They also
-    /// run each read in its own task, which matters here: a cancelled task that awaits an
-    /// `AsyncThrowingStream` ends the stream for everyone.
+    func close() {
+        isClosed.mutate { $0 = true }
+        source.fail(StreamError.alreadyClosed)
+    }
+
+    /// Reads are one at a time: the SDK's readers run each through their serial runner.
     func next() async throws -> Chunk? {
+        // What was buffered before the reader closed is not for a later read.
+        if isClosed.copy() { throw StreamError.alreadyClosed }
         var iterator = stream.makeAsyncIterator()
-        return try await iterator.next()
+        if let chunk = try await iterator.next() { return chunk }
+        // An `AsyncThrowingStream` throws its error once and then ends. A stream that failed must
+        // not read as complete the second time.
+        if let failure = source.failure { throw failure }
+        return nil
     }
 }
 
 /// The core's text reader behind admission's bounded buffer.
 final class GatedTextStreamReader: LiveKitFFI.TextStreamReaderProtocol, @unchecked Sendable {
     private let reader: any LiveKitFFI.TextStreamReaderProtocol
+    private let source: IncomingStreamSource
+    private let admission: IncomingStreamAdmission
     private let chunks: GatedStreamChunks<String>
 
     init(_ reader: any LiveKitFFI.TextStreamReaderProtocol, source: IncomingStreamSource, admission: IncomingStreamAdmission) {
         self.reader = reader
+        self.source = source
+        self.admission = admission
         chunks = GatedStreamChunks(source: source, admission: admission, byteCount: { $0.utf8.count }) {
             try await reader.next()
         }
     }
 
     func info() -> LiveKitFFI.TextStreamInfo { reader.info() }
+
+    func nextProgress() async -> LiveKitFFI.StreamProgress? { await reader.nextProgress() }
+
+    /// Recorded first, so a later read gets this error whatever the core reports as it closes.
+    func close() {
+        chunks.close()
+        admission.cancel(source)
+        reader.close()
+    }
 
     func next() async throws -> String? { try await chunks.next() }
 
@@ -212,16 +242,29 @@ final class GatedTextStreamReader: LiveKitFFI.TextStreamReaderProtocol, @uncheck
 /// The core's byte reader behind admission's bounded buffer.
 final class GatedByteStreamReader: LiveKitFFI.ByteStreamReaderProtocol, @unchecked Sendable {
     private let reader: any LiveKitFFI.ByteStreamReaderProtocol
+    private let source: IncomingStreamSource
+    private let admission: IncomingStreamAdmission
     private let chunks: GatedStreamChunks<Data>
 
     init(_ reader: any LiveKitFFI.ByteStreamReaderProtocol, source: IncomingStreamSource, admission: IncomingStreamAdmission) {
         self.reader = reader
+        self.source = source
+        self.admission = admission
         chunks = GatedStreamChunks(source: source, admission: admission, byteCount: { $0.count }) {
             try await reader.next()
         }
     }
 
     func info() -> LiveKitFFI.ByteStreamInfo { reader.info() }
+
+    func nextProgress() async -> LiveKitFFI.StreamProgress? { await reader.nextProgress() }
+
+    /// Recorded first, so a later read gets this error whatever the core reports as it closes.
+    func close() {
+        chunks.close()
+        admission.cancel(source)
+        reader.close()
+    }
 
     func next() async throws -> Data? { try await chunks.next() }
 

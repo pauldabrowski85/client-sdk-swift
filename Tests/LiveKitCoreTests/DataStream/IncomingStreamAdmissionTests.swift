@@ -888,6 +888,29 @@ struct IncomingStreamAdmissionTests: @unchecked Sendable {
         #expect(await manager.activeHandlerCount == 0)
     }
 
+    /// Chunks already buffered are not handed out once the reader is closed.
+    @Test func closedReaderHandsOutNoBufferedChunk() async throws {
+        let outcome = AsyncCompleter<Result<String?, Error>>(label: "Read after close", defaultTimeout: 5)
+        try await manager.registerTextStreamHandler(for: topicName) { reader, _ in
+            // Let every chunk reach the reader's buffer first.
+            try await Task.sleep(nanoseconds: 300_000_000)
+            await reader.cancel()
+            var iterator = reader.makeAsyncIterator()
+            do {
+                try await outcome.resume(returning: .success(iterator.next()))
+            } catch {
+                outcome.resume(returning: .failure(error))
+            }
+        }
+
+        await sendTextHeader(streamID: "closed")
+        await sendTextChunk(streamID: "closed", content: "first", index: 0)
+        await sendTextChunk(streamID: "closed", content: "second", index: 1)
+
+        let result = try await outcome.wait()
+        #expect(throws: StreamError.alreadyClosed) { try result.get() }
+    }
+
     /// A header on a topic nobody handles is dropped where it arrives. It is never queued, so a
     /// flood of them holds nothing and needs no recovery.
     @Test func unknownTopicFloodIsDroppedWithoutQueueing() async {

@@ -16,14 +16,13 @@
 
 // swiftlint:disable file_length
 
+internal import LiveKitWebRTC
 @preconcurrency import AVFoundation
 import Foundation
 
 #if canImport(ReplayKit)
 import ReplayKit
 #endif
-
-internal import LiveKitWebRTC
 
 public class CameraCapturer: VideoCapturer, @unchecked Sendable {
     /// Current device used for capturing
@@ -86,7 +85,7 @@ public class CameraCapturer: VideoCapturer, @unchecked Sendable {
     var _cameraCapturerState: StateSync<State>
 
     // Used to hide LKRTCVideoCapturerDelegate symbol
-    private lazy var adapter: VideoCapturerDelegateAdapter = .init(cameraCapturer: self)
+    private let adapter: VideoCapturerDelegateAdapter
 
     public var captureSession: AVCaptureSession {
         capturer.captureSession
@@ -101,14 +100,18 @@ public class CameraCapturer: VideoCapturer, @unchecked Sendable {
     }
 
     // RTCCameraVideoCapturer used internally for now
-    private lazy var capturer: LKRTCCameraVideoCapturer = .init(delegate: adapter)
+    private let capturer: LKRTCCameraVideoCapturer
 
     init(delegate: LKRTCVideoCapturerDelegate,
          options: CameraCaptureOptions,
          processor: VideoProcessor? = nil)
     {
         _cameraCapturerState = StateSync(State(options: options))
+        let adapter = VideoCapturerDelegateAdapter()
+        self.adapter = adapter
+        capturer = LKRTCCameraVideoCapturer(delegate: adapter)
         super.init(delegate: delegate, processor: processor)
+        adapter.cameraCapturer = self
 
         log("isMultitaskingAccessSupported: \(isMultitaskingAccessSupported)", .info)
     }
@@ -288,7 +291,11 @@ public class CameraCapturer: VideoCapturer, @unchecked Sendable {
 
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             capturer.startCapture(with: device, format: selectedFormat.format, fps: selectedFps) { error in
-                if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
             }
         }
 
@@ -327,10 +334,6 @@ public class CameraCapturer: VideoCapturer, @unchecked Sendable {
 
 class VideoCapturerDelegateAdapter: NSObject, LKRTCVideoCapturerDelegate, Loggable {
     weak var cameraCapturer: CameraCapturer?
-
-    init(cameraCapturer: CameraCapturer? = nil) {
-        self.cameraCapturer = cameraCapturer
-    }
 
     func capturer(_ capturer: LKRTCVideoCapturer, didCapture frame: LKRTCVideoFrame) {
         guard let cameraCapturer else { return }
@@ -425,9 +428,9 @@ extension AVCaptureDevice.Format {
     // Only include multi-cam supported devices if in multi-cam mode. Otherwise, always include the devices.
     var filterForMultiCamSupport: Bool {
         #if os(iOS) || os(tvOS)
-        return AVCaptureMultiCamSession.isMultiCamSupported ? isMultiCamSupported : true
+        AVCaptureMultiCamSession.isMultiCamSupported ? isMultiCamSupported : true
         #else
-        return true
+        true
         #endif
     }
 }

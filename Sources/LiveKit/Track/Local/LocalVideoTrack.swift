@@ -14,9 +14,8 @@
  * limitations under the License.
  */
 
-import Foundation
-
 internal import LiveKitWebRTC
+import Foundation
 
 @objcMembers
 public class LocalVideoTrack: Track, LocalTrackProtocol, @unchecked Sendable {
@@ -36,6 +35,7 @@ public class LocalVideoTrack: Track, LocalTrackProtocol, @unchecked Sendable {
         rtcTrack.isEnabled = true
 
         self.capturer = capturer
+        capturer.set(repeatsLastFrameWhileIdle: source == .screenShareVideo)
         videoSourceBox = RTCBox(videoSource)
 
         super.init(name: name,
