@@ -16,11 +16,10 @@
 
 // swiftlint:disable file_length
 
-import Combine
-import Foundation
-
 internal import LiveKitFFI
 internal import LiveKitWebRTC
+import Combine
+import Foundation
 
 #if canImport(Network)
 import Network
@@ -558,16 +557,14 @@ public class Room: NSObject, @unchecked Sendable, ObservableObject, Loggable {
         var nextRegion: RegionInfo?
         let regionManager = await regionManager(for: providedUrl)
 
-        if providedUrl.isCloud {
-            if let regionManager {
-                await regionManager.resetAttempts(onlyIfExhausted: true)
+        if providedUrl.isCloud, let regionManager {
+            await regionManager.resetAttempts(onlyIfExhausted: true)
 
-                if let preparedRegion {
-                    nextUrl = preparedRegion.url
-                    nextRegion = preparedRegion
-                } else if await regionManager.shouldRequestSettings() {
-                    await regionManager.prepareSettingsFetch(token: token)
-                }
+            if let preparedRegion {
+                nextUrl = preparedRegion.url
+                nextRegion = preparedRegion
+            } else if await regionManager.shouldRequestSettings() {
+                await regionManager.prepareSettingsFetch(token: token)
             }
         }
 
@@ -697,6 +694,7 @@ extension Room {
     //   recursive cleanUp call through the onFailure path.
     //
     // Cancellation contract — cleanUp() must NEVER be guarded by Task.isCancelled:
+    // A Leave handler continues cleanup after SignalClient.cleanUp cancels its message loop.
     //
     //   disconnect()
     //       cancelReconnect() ──► reconnectTask cancelled
@@ -1035,6 +1033,7 @@ extension Room: AppStateDelegate {
 
 // MARK: - Devices
 
+// swiftformat:disable:next extensionAttributes
 public extension Room {
     /// Set this to true to bypass initialization of voice processing.
     @available(*, deprecated, renamed: "AudioManager.shared.isVoiceProcessingBypassed")

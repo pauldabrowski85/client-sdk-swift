@@ -14,9 +14,8 @@
  * limitations under the License.
  */
 
-import Foundation
-
 internal import LiveKitWebRTC
+import Foundation
 
 extension LKRTCPeerConnectionState {
     var isConnected: Bool {
@@ -56,19 +55,19 @@ extension Room: TransportDelegate {
             }
         }
 
-        if _state.connectionState == .connected {
-            // Attempt re-connect if primary or publisher transport failed
-            if transport.isPrimary || (_state.hasPublished && transport.target == .publisher), pcState.isDisconnected {
-                Task {
-                    guard self.isCurrentTransport(
-                        transport,
-                        receiveGeneration: receiveGeneration
-                    ) else { return }
-                    do {
-                        try await startReconnect(reason: .transport)
-                    } catch {
-                        log("Failed calling startReconnect, error: \(error)", .error)
-                    }
+        if _state.connectionState == .connected,
+           // Attempt re-connect if primary or publisher transport failed
+           transport.isPrimary || (_state.hasPublished && transport.target == .publisher), pcState.isDisconnected
+        {
+            Task {
+                guard self.isCurrentTransport(
+                    transport,
+                    receiveGeneration: receiveGeneration
+                ) else { return }
+                do {
+                    try await startReconnect(reason: .transport)
+                } catch {
+                    log("Failed calling startReconnect, error: \(error)", .error)
                 }
             }
         }

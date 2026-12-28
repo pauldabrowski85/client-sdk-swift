@@ -14,9 +14,8 @@
  * limitations under the License.
  */
 
-import Foundation
-
 internal import LiveKitFFI
+import Foundation
 
 // The objects the Rust core calls into. Split from `DataStreams` itself so the coordinator file
 // stays about coordination; each type here is a thin adapter that forwards across the boundary.
@@ -127,6 +126,22 @@ extension DataStreams {
                     contexts.close(streamID, context)
                 }
             }
+        }
+    }
+
+    // MARK: - Progress delegate
+
+    /// Hands the progress of an outgoing send to the caller's closure. The core calls it inside the
+    /// send, on the thread that polls it.
+    final class ProgressDelegate: LiveKitFFI.StreamProgressDelegate {
+        private let report: @Sendable (StreamProgress) -> Void
+
+        init(_ report: @escaping @Sendable (StreamProgress) -> Void) {
+            self.report = report
+        }
+
+        func onProgress(progress: LiveKitFFI.StreamProgress) {
+            report(StreamProgress(progress))
         }
     }
 

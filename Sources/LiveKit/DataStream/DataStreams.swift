@@ -14,9 +14,8 @@
  * limitations under the License.
  */
 
-import Foundation
-
 internal import LiveKitFFI
+import Foundation
 
 // MARK: - DataStreams
 
@@ -250,10 +249,11 @@ final class DataStreams: NSObject, @unchecked Sendable, Loggable {
 
     // MARK: - Sending
 
-    func sendText(_ text: String, options: StreamTextOptions) async throws -> TextStreamInfo {
+    func sendText(_ text: String, options: StreamTextOptions, onProgress: (@Sendable (StreamProgress) -> Void)? = nil) async throws -> TextStreamInfo {
         var options = options.ffi
         let id = options.id ?? UUID().uuidString
         options.id = id
+        options.progress = onProgress.map(ProgressDelegate.init)
         return try await TextStreamInfo(
             calling(streamID: id) { [options] in try await $0.sendText(text: text, options: options) },
             encryptionType: currentEncryptionType
@@ -285,36 +285,31 @@ final class DataStreams: NSObject, @unchecked Sendable, Loggable {
         return info
     }
 
-    func sendBytes(_ data: Data, options: StreamByteOptions) async throws -> ByteStreamInfo {
+    func sendBytes(_ data: Data, options: StreamByteOptions, onProgress: (@Sendable (StreamProgress) -> Void)? = nil) async throws -> ByteStreamInfo {
         var options = options.ffi
         let id = options.id ?? UUID().uuidString
         options.id = id
+        options.progress = onProgress.map(ProgressDelegate.init)
         return try await ByteStreamInfo(
             calling(streamID: id) { [options] in try await $0.sendBytes(data: data, options: options) },
             encryptionType: currentEncryptionType
         )
     }
 
-    func sendFile(_ fileURL: URL, options: StreamByteOptions) async throws -> ByteStreamInfo {
-        // The FFI reads the file's bytes but doesn't infer its metadata, so resolve name/MIME/size
-        // from disk here (matching the previous implementation) unless the caller set them.
+    func sendFile(_ fileURL: URL, options: StreamByteOptions, onProgress: (@Sendable (StreamProgress) -> Void)? = nil) async throws -> ByteStreamInfo {
+        // Supply the name/MIME defaults from disk unless the caller set them. The core derives
+        // the file's size itself.
         guard let fileInfo = FileInfo(for: fileURL) else {
             throw StreamError.fileInfoUnavailable
         }
+        var ffiOptions = options.ffi
         let id = options.id ?? UUID().uuidString
-        let ffiOptions = LiveKitFFI.StreamByteOptions(
-            topic: options.topic,
-            attributes: options.attributes,
-            destinationIdentities: options.destinationIdentities.map(\.stringValue),
-            id: id,
-            mimeType: options.mimeType ?? fileInfo.mimeType,
-            name: options.name ?? fileInfo.name,
-            totalLength: UInt64(fileInfo.size),
-            compress: options.compress,
-            senderIdentity: options.senderIdentity?.stringValue,
-        )
+        ffiOptions.id = id
+        ffiOptions.mimeType = options.mimeType ?? fileInfo.mimeType
+        ffiOptions.name = options.name ?? fileInfo.name
+        ffiOptions.progress = onProgress.map(ProgressDelegate.init)
         return try await ByteStreamInfo(
-            calling(streamID: id) { try await $0.sendFile(path: fileURL.path, options: ffiOptions) },
+            calling(streamID: id) { [ffiOptions] in try await $0.sendFile(path: fileURL.path, options: ffiOptions) },
             encryptionType: currentEncryptionType
         )
     }
@@ -430,21 +425,16 @@ final class DataStreams: NSObject, @unchecked Sendable, Loggable {
     // MARK: - Stream open dispatch (called from the incoming delegate)
 
     func handleByteStreamOpened(_ ffiReader: LiveKitFFI.ByteStreamReader, identity: String) {
-        let ffiInfo = ffiReader.info()
         // A stream admission no longer knows was reset before the core opened it.
-        guard let source = admission.claim(attributes: ffiInfo.attributes) else { return }
-        let info = ByteStreamInfo(ffiInfo, source: source)
+        guard let source = admission.claim(attributes: ffiReader.info().attributes) else { return }
+        let reader = ByteStreamReader(GatedByteStreamReader(ffiReader, source: source, admission: admission), source: source)
+        let info = reader.info
         guard let handler = byteStreamHandlers.copy()[info.topic]?.handler else {
             logMissingHandler(topic: info.topic, id: info.id, identity: identity)
             admission.cancel(source)
             admission.handlerCompleted(source)
             return
         }
-        let reader = ByteStreamReader(
-            GatedByteStreamReader(ffiReader, source: source, admission: admission),
-            info: info,
-            trailer: source.trailer
-        )
         let participantIdentity = source.identity
         Task.detachedDiscarding { [admission] in
             defer { admission.handlerCompleted(source) }
@@ -453,10 +443,10 @@ final class DataStreams: NSObject, @unchecked Sendable, Loggable {
     }
 
     func handleTextStreamOpened(_ ffiReader: LiveKitFFI.TextStreamReader, identity: String) {
-        let ffiInfo = ffiReader.info()
         // A stream admission no longer knows was reset before the core opened it.
-        guard let source = admission.claim(attributes: ffiInfo.attributes) else { return }
-        let info = TextStreamInfo(ffiInfo, source: source)
+        guard let source = admission.claim(attributes: ffiReader.info().attributes) else { return }
+        let reader = TextStreamReader(GatedTextStreamReader(ffiReader, source: source, admission: admission), source: source)
+        let info = reader.info
         guard let entry = textStreamHandlers.copy()[info.topic] else {
             logMissingHandler(topic: info.topic, id: info.id, identity: identity)
             admission.cancel(source)
@@ -464,12 +454,6 @@ final class DataStreams: NSObject, @unchecked Sendable, Loggable {
             return
         }
         let handler = entry.handler
-        let reader = TextStreamReader(
-            GatedTextStreamReader(ffiReader, source: source, admission: admission),
-            info: info,
-            trailer: source.trailer,
-            cancelSource: { [admission] in admission.cancel(source) }
-        )
         let participantIdentity = source.identity
         let topic = info.topic
         guard entry.isOrdered else {
@@ -509,8 +493,7 @@ final class DataStreams: NSObject, @unchecked Sendable, Loggable {
         ordered.mutate { state in
             // Dropped here rather than on completion: the id is free again the moment the stream
             // ends, and a sender that reuses it must register a fresh entry.
-            guard let entry = state.openStreams.removeValue(forKey: streamID) else { return }
-            guard let task = state.running[entry.topic]?.removeValue(forKey: entry.token) else { return }
+            guard let entry = state.openStreams.removeValue(forKey: streamID), let task = state.running[entry.topic]?.removeValue(forKey: entry.token) else { return }
             state.finishing[entry.topic, default: [:]][entry.token] = task
         }
     }

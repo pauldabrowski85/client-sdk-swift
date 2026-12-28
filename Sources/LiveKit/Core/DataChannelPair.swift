@@ -14,9 +14,8 @@
  * limitations under the License.
  */
 
-import Foundation
-
 internal import LiveKitWebRTC
+import Foundation
 
 // MARK: - Internal delegate
 
@@ -324,7 +323,7 @@ class DataChannelPair: NSObject, @unchecked Sendable, Loggable {
         }
     }
 
-    private func handle(
+    func handle(
         received data: Data,
         from dataChannel: LKRTCDataChannel,
         kind: ChannelKind
